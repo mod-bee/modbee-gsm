@@ -218,10 +218,4 @@ factor of ten. Every one of those would have reached a site.
 
 ## Licence
 
-GNU Affero General Public License, Version 3, **with additional ModBee terms**
-(see [LICENSE](LICENSE)). Use is non-commercial; **commercial use requires a
-separate licence**: contact info@modbee.org.
-
-The source deliberately carries no SPDX identifier: the additional terms mean
-this is not plain AGPL-3.0, and stamping that identifier on it would tell
-automated tooling the opposite of what LICENSE says.
+GNU Affero General Public License, Version 3 only (see [LICENSE](LICENSE)).
