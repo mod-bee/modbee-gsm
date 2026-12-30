@@ -80,6 +80,11 @@ public:
     bool parseSendResult(const char* line, size_t length, size_t requested,
                          GsmResult& out, const GsmEndpoint& endpoint) const override;
 
+    void ackQueryCommand(uint8_t socketId, const GsmEndpoint& endpoint,
+                         GsmCmdBuf& out) const override;
+    bool parseAcked(const char* line, size_t length, uint32_t& taken,
+                    uint32_t& acked) const override;
+
     GsmUrcKind classifyUrc(const char* line, size_t length, GsmUrcInfo& out) const override;
     const char* urcPrefix(uint8_t index) const override;
     bool isFinalResult(const char* line, size_t length, GsmResult& out) const override;

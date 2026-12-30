@@ -105,6 +105,12 @@ GsmDriverA76XX::GsmDriverA76XX() {
     // carrier, which the socket layer respects for datagrams.
     _profile.maxSendChunk = 1500;
 
+    // [A76XX §15.2.4] A send into a full buffer is answered with fewer bytes
+    // than were given, and the manual gives the connection up for it. How large
+    // the buffer is it does not say. Two full sends fit in this and a third
+    // waits for the far end: 4 KB a round trip is more than the UART carries.
+    _profile.sendWindow = 4096;
+
     // [A76XX §15.2.5] "+CIPRXGET: (0-5),(0-9),(1-1500)" - mode 2 reads ASCII
     // up to 1500. Mode 3 reads hex up to 750, which this library never uses:
     // hex doubles the bytes on a link that has no flow control.
@@ -1033,16 +1039,35 @@ bool GsmDriverA76XX::parseSendResult(const char* line, size_t length,
         return true;
     }
 
-    // THE RULE THAT LOOKS LIKE A TRANSIENT FAILURE AND IS NOT.
-    //
-    // [A76XX §15.2.4] "If the <cnfSendLength> is not equal to the
-    // <reqSendLength>, the socket then cannot be used further." -1 means the
-    // connection is already gone; 0 means the send buffer or the far end's
-    // window is full. In every case the socket is finished, so this concludes
-    // SocketClosed and the socket layer reopens rather than retrying a send
-    // into something that no longer exists.
-    out = GsmStatus::SocketClosed;
+    // [A76XX §15.2.4] -1: "the connection is disconnected".
+    if (confirmed < 0) { out = GsmStatus::SocketClosed; return true; }
+
+    // Fewer than were given, 0 among them: "own send buffer or other side's
+    // congestion window are full". The manual adds that "the socket then cannot
+    // be used further"; whether it can, and how much was taken, AT+CIPACK says -
+    // the socket layer asks it before it sends another byte.
+    out = GsmStatus::Error;
     return true;
+}
+
+void GsmDriverA76XX::ackQueryCommand(uint8_t socketId, const GsmEndpoint& endpoint,
+                                     GsmCmdBuf& out) const {
+    // [A76XX §15.2.16] AT+CIPACK=<link_num>, TCP on the plain stack only.
+    out.clear();
+    if (endpoint.security == GsmSecurity::Module) { return; }
+    out.add("AT+CIPACK=");
+    out.add((uint32_t)socketId);
+}
+
+bool GsmDriverA76XX::parseAcked(const char* line, size_t length, uint32_t& taken,
+                                uint32_t& acked) const {
+    // "+CIPACK: <sent_data_size>,<ack_data_size>,<recv_data_size>"
+    GsmField rest, field;
+    return GsmParse::afterPrefix(line, length, "+CIPACK", rest) &&
+           GsmParse::field(rest.data, rest.length, 0, field) &&
+           GsmParse::toUnsigned(field, taken) &&
+           GsmParse::field(rest.data, rest.length, 1, field) &&
+           GsmParse::toUnsigned(field, acked);
 }
 
 // =============================================================================

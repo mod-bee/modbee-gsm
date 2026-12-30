@@ -58,7 +58,7 @@ row below is cited in the driver source:
 | Open result | `OK`, then `+CIPOPEN:` **later** | `+CAOPEN:` **then** `OK` |
 | Send limit | 1500 | 1460 |
 | Receive | `+CIPRXGET: 2,<id>,<len>,<rest>` then bytes on the next line | `+CARECV: <len>,` then bytes **on the same line** |
-| Short send | **fatal to the socket** | free space queryable in advance |
+| Short send | the manual says **fatal**; `AT+CIPACK` tells what was taken | free space queryable in advance |
 | TLS | a **separate 16-command family**, 2 sessions, 2048-byte limit | a **flag** on the ordinary open, 13 sessions, 1460 |
 | SIM serial | `AT+CICCID` → `+ICCID: …` | `AT+CCID` → **bare digits, no prefix** |
 | GNSS | `AT+CGNSSPWR`, `AT+CGNSSINFO`, 17 fields, NMEA coordinates | `AT+CGNSPWR`, `AT+CGNSINF`, 18 fields, **signed decimal degrees** |

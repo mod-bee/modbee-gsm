@@ -117,6 +117,7 @@ bool GsmAtEngine::begin(GsmTransport* transport) {
     _state = State::Idle;
     _cancelPrompt = false;
     _settling = false;
+    _trailing = false;
     _counters = Counters();
     return true;
 }
@@ -165,6 +166,7 @@ void GsmAtEngine::abandonAll(GsmStatus status) {
     _parser.reset();
     _cancelPrompt = false;
     _settling = false;
+    _trailing = false;
 
     if (_state != State::Idle) { conclude(status); }
     retireOlderThan(boundary, status);
@@ -181,6 +183,7 @@ void GsmAtEngine::end() {
     _parser.reset();
     _cancelPrompt = false;
     _settling = false;
+    _trailing = false;
 
     // EVERYTHING OUTSTANDING IS CONCLUDED, including what is on the wire.
     // Anything less leaves a caller waiting forever for a link that has gone.
@@ -541,6 +544,12 @@ void GsmAtEngine::handleLine(const char* line, size_t length, bool truncated) {
     // An empty line is framing, not content. Modems emit them liberally.
     if (length == 0) { return; }
 
+    // The ERROR behind the final line that concluded the last command. Nobody's.
+    if (_trailing && _state == State::Idle && equals(line, length, "ERROR")) {
+        _trailing = false;
+        return;
+    }
+
     // A truncated line cannot be matched against anything, because what is
     // missing may be exactly what would have distinguished it. Passed to the
     // reply handler so nothing is lost, never treated as a final result.
@@ -581,6 +590,16 @@ void GsmAtEngine::handleLine(const char* line, size_t length, bool truncated) {
 
     GsmResult final = GsmStatus::Ok;
     if (matchFinalResult(line, length, final)) {
+        // NO SEND SUCCEEDS BEFORE ITS PAYLOAD HAS GONE. An OK here is the late
+        // answer of a command given up on. Taken for this one's, the prompt
+        // behind it found nobody waiting, and the module took the commands that
+        // followed as the payload it had been promised.
+        if (final.isOk() && (_state == State::AwaitingPrompt ||
+                             (_state == State::SendingPayload &&
+                              _sentCursor < _active.payloadLength))) {
+            return;
+        }
+
         // THE DEFERRED CASE. A successful first answer is not the conclusion
         // when a second one is coming - AT+CIPOPEN returns OK and then, up to
         // two minutes later, the result that actually says whether the socket
@@ -638,6 +657,12 @@ bool GsmAtEngine::matchFinalResult(const char* line, size_t length, GsmResult& o
     // Whatever the module invents on top. The driver owns that table.
     if (_finalHook != nullptr &&
         _finalHook(_finalHookContext, line, length, out)) {
+        // Only when it concludes something: see _trailing.
+        if (_state == State::AwaitingResult || _state == State::AwaitingPrompt ||
+            _state == State::SendingPayload) {
+            _trailing = true;
+            _trailingUntil = (gsm_time_t)(gsm_millis() + GSM_TRAILING_ERROR_MS);
+        }
         return true;
     }
 
@@ -717,6 +742,10 @@ bool GsmAtEngine::withdraw(size_t index, GsmDoneFn& done, void*& context) {
 
 void GsmAtEngine::startNext() {
     if (_state != State::Idle || _queued == 0) { return; }
+    if (_trailing) {
+        if (gsm_isFuture(gsm_millis(), _trailingUntil)) { return; }
+        _trailing = false;
+    }
 
     // Oldest first. What is accepted first leaves first - anything that
     // carries its own ordering depends on it, and a modem's own state machine

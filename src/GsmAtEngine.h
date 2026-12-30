@@ -84,6 +84,12 @@
 #define GSM_PROMPT_CANCEL_SETTLE_MS 100
 #endif
 
+// How long the next command waits for the "ERROR" that follows a module's own
+// final line. See GsmAtEngine::_trailing.
+#ifndef GSM_TRAILING_ERROR_MS
+#define GSM_TRAILING_ERROR_MS 100
+#endif
+
 // How much the engine drains from the link in one poll(), by default.
 //
 // Bounded so that poll() does a predictable amount of work whatever the modem
@@ -386,6 +392,14 @@ private:
     // rather than conclude the command that follows.
     bool       _settling = false;
     gsm_time_t _settleUntil = 0;
+
+    // A command was concluded by a final line of the module's own, and the
+    // plain ERROR that follows it ("+IP ERROR: No data", then "ERROR") is still
+    // to come. The next command waits for it: started at once, it was that
+    // command the ERROR concluded - a send refused in the middle of a healthy
+    // connection, with the module left at its prompt.
+    bool       _trailing = false;
+    gsm_time_t _trailingUntil = 0;
 
     gsm_time_t _serviceUs = 0;
     size_t     _atLineLimit = 0;

@@ -360,6 +360,22 @@ public:
     virtual const char* sendDeferredPrefix(const GsmEndpoint& endpoint) const {
         (void)endpoint; return nullptr;
     }
+
+    // How much of a TCP stream the module has taken and the far end has
+    // acknowledged, asked only where GsmProfile::sendWindow is set. Empty where
+    // the module has no such query for this kind of socket.
+    virtual void ackQueryCommand(uint8_t socketId, const GsmEndpoint& endpoint,
+                                 GsmCmdBuf& out) const {
+        (void)socketId; (void)endpoint; out.clear();
+    }
+
+    // The answer: both counted from the open, both wrapping at 2^32.
+    virtual bool parseAcked(const char* line, size_t length, uint32_t& taken,
+                            uint32_t& acked) const {
+        (void)line; (void)length; (void)taken; (void)acked;
+        return false;
+    }
+
     virtual void fetchCommand(uint8_t socketId, size_t maxBytes,
                               const GsmEndpoint& endpoint, GsmCmdBuf& out) const = 0;
     virtual void closeCommand(uint8_t socketId, const GsmEndpoint& endpoint,

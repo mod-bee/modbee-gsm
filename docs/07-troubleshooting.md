@@ -128,8 +128,11 @@ On one module a short send is **fatal to the socket**, by design:
 > "If the `<cnfSendLength>` is not equal to the `<reqSendLength>`, the socket
 > then cannot be used further."
 
-Reopen it. Do not retry the send — `GsmResult::isRetryable()` returns false for
-exactly this reason.
+The library keeps clear of it: no more than `GsmProfile::sendWindow` bytes are on
+their way without the far end's acknowledgement, and after a short count it asks
+`AT+CIPACK` how much was taken and goes on from there. If the socket ends all the
+same, `GsmSockets::lastLoss()` says why, and how much was sent and acknowledged.
+Reopen it.
 
 ## Every socket fails at once with `BearerLost`
 

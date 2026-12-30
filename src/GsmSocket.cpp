@@ -9,6 +9,21 @@
 #include "GsmCmdBuf.h"
 #include "GsmNoExcept.h"
 
+namespace {
+
+// While a send waits, the module is asked this often what has been acknowledged.
+constexpr uint32_t kAskAckedMs = 100;
+
+// Nothing acknowledged for so long, from a far end that sends, is a module that
+// does not count it.
+constexpr uint32_t kNeverAckedMs = 10000;
+
+// So many sends in a row of which nothing was taken, each with everything
+// before it acknowledged, are a connection the module will not send on.
+constexpr uint8_t kRefusalsAtMost = 3;
+
+} // namespace
+
 const char* gsm_socketStateName(GsmSocketState state) {
     switch (state) {
         case GsmSocketState::Closed:  return "closed";
@@ -31,6 +46,7 @@ void GsmSockets::release() {
     gsm_freeLarge(_sockets);
     _sockets = nullptr;
     _count = 0;
+    _nextSlot = 0;
     _haveTx = _haveRx = 0;
 }
 
@@ -171,10 +187,14 @@ GsmSocket* GsmSockets::open(const char* host, uint16_t port,
     // the profile is asked rather than a constant assumed.
     const uint8_t moduleLimit = profile.maxSockets;
 
-    for (uint8_t index = 0; index < _count; index++) {
+    // NOT THE ONE USED LAST, while there is another. The module answers a close
+    // before it is done with it - what it still holds goes out first - and what
+    // it says of that link later ("closed") would be taken for the new one's.
+    for (uint8_t tried = 0; tried < _count; tried++) {
+        const uint8_t index = (uint8_t)((_nextSlot + tried) % _count);
         GsmSocket& socket = _sockets[index];
         if (socket._inUse) { continue; }
-        if (index >= moduleLimit) { break; }
+        if (index >= moduleLimit) { continue; }
 
         // Module socket identifiers start where the module says they start;
         // some number from zero and some from one.
@@ -238,6 +258,7 @@ GsmSocket* GsmSockets::open(const char* host, uint16_t port,
         if (kind == GsmSocketKind::Udp && !profile.hasUdp) { return nullptr; }
 
         socket.configure(this, endpoint);
+        _nextSlot = (uint8_t)((index + 1) % _count);
         return &socket;
     }
     return nullptr;
@@ -340,6 +361,14 @@ void GsmSocket::reset() {
     _rxHead = 0;
     _rxCount = 0;
     _expectedFetch = 0;
+    _taken = _acked = 0;
+    _answered = false;
+    _asksAcked = false;
+    _heard = false;
+    _waiting = false;
+    _inDoubt = false;
+    _refusals = 0;
+    _fetchFirst = false;
 }
 
 void GsmSocket::configure(GsmSockets* owner, GsmEndpoint endpoint) {
@@ -597,6 +626,9 @@ void GsmSocket::onOpenReply(void* context, const char* line, size_t length) {
         if (result.opened) {
             self->_state = GsmSocketState::Open;
             self->_linkOpen = true;
+            self->_asksAcked = driver->profile().sendWindow != 0 &&
+                               self->_endpoint.kind == GsmSocketKind::Tcp &&
+                               self->_endpoint.security == GsmSecurity::Plain;
             self->armUnreadCheck();
         } else {
             // The module's own reason, in its own numbering, carried intact.
@@ -675,10 +707,118 @@ size_t GsmSocket::datagramLimit() const {
     return limit;
 }
 
-void GsmSocket::beginSend() {
+// Whether this many bytes may go to the module now. False while the send waits;
+// it asks what has been acknowledged meanwhile, and ends a connection on which
+// nothing moves for as long as the module itself would try to send.
+//
+// A FULL MODULE IS WAITED FOR, NOT RUN INTO. Its buffer empties at the speed of
+// the uplink, a send into a full one is refused, and by its manual the
+// connection is then lost. So no more than a window's worth is ever on its way.
+bool GsmSocket::sendMayGo(size_t chunk) {
+    if (!_asksAcked) { return true; }
+
+    const GsmProfile& profile = _owner->modem()->driver()->profile();
+    const uint32_t held = _taken - _acked;
+    if (!_inDoubt && (held == 0 || held + chunk <= profile.sendWindow)) {
+        _waiting = false;
+        return true;
+    }
+
+    const gsm_time_t now = gsm_millis();
+    if (!_waiting) {
+        _waiting = true;
+        _movedAt = _askAckedAt = now;
+    }
+    if ((gsm_time_t)(now - _movedAt) >= profile.socketSendTimeoutMs) {
+        fail(GsmStatus::Timeout);
+        return false;
+    }
+    if (!gsm_isFuture(now, _askAckedAt)) { askAcked(); }
+    return false;
+}
+
+void GsmSocket::askAcked() {
+    _askAckedAt = (gsm_time_t)(gsm_millis() + kAskAckedMs);
+
+    GsmModem* modem = _owner->modem();
+    GsmCmdBuf command;
+    modem->driver()->ackQueryCommand(_socketId, _endpoint, command);
+    if (command.isEmpty() || command.overflowed()) { return; }
+
+    GsmCommand request;
+    request.text = command.text();
+    request.timeoutMs = modem->driver()->profile().defaultCommandTimeoutMs;
+    request.onDone = &GsmSocket::onAckedDone;
+    request.onReply = &GsmSocket::onAckedReply;
+    request.context = this;
+    _answered = false;
+    if (modem->engine().submit(request).status() == GsmStatus::Queued) { _busy = true; }
+}
+
+void GsmSocket::onAckedReply(void* context, const char* line, size_t length) {
+    GsmSocket* self = (GsmSocket*)context;
+    GsmDriver* driver = self->_owner->modem()->driver();
+    if (driver != nullptr &&
+        driver->parseAcked(line, length, self->_saidTaken, self->_saidAcked)) {
+        self->_answered = true;
+    }
+}
+
+void GsmSocket::onAckedDone(void* context, GsmResult result) {
+    GsmSocket* self = (GsmSocket*)context;
+    self->_busy = false;
+    if (self->_releasing) { self->finishRelease(); return; }
+    if (self->_state != GsmSocketState::Open) { return; }
+
+    // Asked again, until the wait has lasted too long.
+    if (result.status() == GsmStatus::Timeout) { return; }
+
+    // NOT AN ANSWER TO GO BY: refused, more acknowledged than was taken, or
+    // still nothing at all after a while, though the far end is there and
+    // sends. After a refused send that is a connection that is gone. Otherwise
+    // this module cannot say, and its sends go as they come.
+    const uint32_t most = self->_taken + (uint32_t)(self->_inDoubt ? self->_txInFlight : 0);
+    if (!result.isOk() || !self->_answered || (int32_t)(most - self->_saidAcked) < 0 ||
+        (self->_saidAcked == 0 && self->_taken != 0 && self->_heard &&
+         (gsm_time_t)(gsm_millis() - self->_movedAt) >= kNeverAckedMs)) {
+        if (self->_inDoubt) { self->fail(self->_doubt); return; }
+        self->_asksAcked = false;
+        return;
+    }
+
+    if (self->_saidAcked != self->_acked) {
+        self->_acked = self->_saidAcked;
+        self->_movedAt = gsm_millis();
+    }
+    if (!self->_inDoubt || self->_saidTaken != self->_saidAcked) { return; }
+
+    // Everything it took has arrived, so what it counts is all it took: the
+    // refused send goes on behind that, no byte twice and none left out.
+    const uint32_t part = self->_saidTaken - self->_taken;
+    if (part > self->_txInFlight || (part == 0 && ++self->_refusals >= kRefusalsAtMost)) {
+        self->fail(self->_doubt);
+        return;
+    }
+    if (part != 0) { self->_refusals = 0; }
+    self->_inDoubt = false;
+    self->_waiting = false;
+    self->sent(part);
+}
+
+// The head of the transmit buffer has gone to the module.
+void GsmSocket::sent(size_t bytes) {
+    for (size_t i = bytes; i < _txCount; i++) { _tx[i - bytes] = _tx[i]; }
+    _txCount -= bytes;
+    _txInFlight = 0;
+    _taken += (uint32_t)bytes;
+    _bytesSent += (uint32_t)bytes;
+}
+
+// True when a send went to the engine; false when there is none to make now.
+bool GsmSocket::beginSend() {
     GsmModem* modem = _owner->modem();
     GsmDriver* driver = modem->driver();
-    if (driver == nullptr) { return; }
+    if (driver == nullptr) { return false; }
 
     const GsmProfile& profile = driver->profile();
 
@@ -697,9 +837,11 @@ void GsmSocket::beginSend() {
     // reach the far end depending on the carrier.
     if (_endpoint.kind == GsmSocketKind::Udp && chunk > 1400) { chunk = 1400; }
 
+    if (!sendMayGo(chunk)) { return false; }
+
     GsmCmdBuf command;
     driver->sendCommand(_socketId, chunk, _endpoint, command);
-    if (command.isEmpty() || command.overflowed()) { return; }
+    if (command.isEmpty() || command.overflowed()) { return false; }
 
     GsmCommand request;
     request.text = command.text();
@@ -724,7 +866,9 @@ void GsmSocket::beginSend() {
     if (modem->engine().submit(request).status() == GsmStatus::Queued) {
         _busy = true;
         _txInFlight = chunk;
+        _fetchFirst = true;
     }
+    return _busy;
 }
 
 void GsmSocket::onSendReply(void* context, const char* line, size_t length) {
@@ -736,15 +880,16 @@ void GsmSocket::onSendReply(void* context, const char* line, size_t length) {
     GsmResult outcome = GsmStatus::Ok;
     if (driver->parseSendResult(line, length, self->_txInFlight, outcome, self->_endpoint)) {
         if (!outcome.isOk()) {
-            // THE RULE THAT LOOKS TRANSIENT AND IS NOT.
-            //
-            // One family's manual: "If the <cnfSendLength> is not equal to the
-            // <reqSendLength>, the socket then cannot be used further." So a
-            // short send is terminal - the driver concludes SocketClosed, and
-            // retrying the send would write into something already gone. The
-            // socket must be reopened; the send must not be repeated on it.
-            self->_lastError = outcome;
-            self->_state = GsmSocketState::Failed;
+            // A SHORT SEND IS NEVER REPEATED BLINDLY: the bytes that were taken
+            // would go twice. Where the module can be asked how many they were,
+            // it is, and the stream goes on behind them. Where it cannot, or
+            // says the connection is gone, the socket ends here.
+            if (self->_asksAcked && outcome.status() != GsmStatus::SocketClosed) {
+                self->_inDoubt = true;
+                self->_doubt = GsmStatus::SocketClosed;
+            } else {
+                self->fail(outcome);
+            }
         }
     }
 }
@@ -760,20 +905,23 @@ void GsmSocket::onSendDone(void* context, GsmResult result) {
         return;
     }
 
+    // Refused outright - "busy", or a connection that has just gone. Which, and
+    // that nothing was taken, the module is asked as after a short count.
+    if (self->_asksAcked && (result.status() == GsmStatus::Error ||
+                             result.status() == GsmStatus::ModuleError)) {
+        self->_inDoubt = true;
+        self->_doubt = result;
+    }
+    if (self->_inDoubt) { return; }
+
     if (result.isOk()) {
         // Consume what went. Anything beyond it stays queued for the next
         // send, which is how a write larger than one chunk is carried.
-        const size_t sent = self->_txInFlight;
-        for (size_t i = sent; i < self->_txCount; i++) {
-            self->_tx[i - sent] = self->_tx[i];
-        }
-        self->_txCount -= sent;
-        self->_bytesSent += (uint32_t)sent;
+        self->_refusals = 0;
+        self->sent(self->_txInFlight);
     } else {
         self->fail(result);
-        self->_txCount = 0;
     }
-    self->_txInFlight = 0;
 }
 
 // =============================================================================
@@ -949,6 +1097,7 @@ void GsmSocket::takePayload(const uint8_t* data, size_t length) {
     // shortfall here means the modem sent more than it was asked for - which
     // is worth counting separately rather than hiding in the received total.
     _bytesReceived += (uint32_t)stored;
+    if (stored != 0) { _heard = true; }
     if (stored < length) { _bytesDropped += (uint32_t)(length - stored); }
 
     if (_expectedFetch >= length) { _expectedFetch -= length; }
@@ -1039,10 +1188,14 @@ void GsmSocket::service() {
     if (_busy) { return; }      // one operation at a time per socket
 
     if (_state == GsmSocketState::Open) {
-        // Sending first. An application that writes and then waits for a reply
-        // deadlocks if the reply is fetched ahead of the request going out.
-        if (_txCount > 0) { beginSend(); return; }
-        if (_dataWaiting && _rxCount < _rxSize) { beginFetch(); return; }
+        // Sending first, and after each send one fetch: with more to send than
+        // the link carries, what arrived lay in the module until its buffer was
+        // full too. A send that waits for the far end holds nothing up.
+        const bool canFetch = _dataWaiting && _rxCount < _rxSize;
+        if (_txCount > 0 && !(canFetch && _fetchFirst)) {
+            if (beginSend() || _busy || _state != GsmSocketState::Open) { return; }
+        }
+        if (canFetch) { _fetchFirst = false; beginFetch(); return; }
 
         // Drained, and the peer had already gone. Concluding here rather than
         // in read() means an application that never reads still sees the close.
@@ -1109,6 +1262,16 @@ void GsmSocket::onUnreadDone(void* context, GsmResult result) {
 }
 
 void GsmSocket::fail(GsmResult reason) {
+    if (_state == GsmSocketState::Open) {
+        GsmSockets::Loss& loss = _owner->_loss;
+        loss.count++;
+        loss.reason = reason;
+        loss.byPeer = _peerClosed;
+        loss.taken = _taken;
+        loss.acked = _acked;
+        loss.unsent = _txCount;
+    }
+    _inDoubt = false;
     _lastError = reason;
     _state = GsmSocketState::Failed;
     _txCount = 0;

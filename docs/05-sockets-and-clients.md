@@ -48,14 +48,16 @@ A send issued before its bytes are in hand can wedge the AT channel outright.
 So `write()` buffers, and the command is only issued when the whole chunk can
 be completed.
 
-### A short send is fatal on one module
+### A full send buffer
 
 > "If the `<cnfSendLength>` is not equal to the `<reqSendLength>`, the socket
 > then cannot be used further." — A76XX §15.2.4
 
-It *looks* transient — the buffer was full, try again — and it is not. The
-driver concludes `SocketClosed`, and the socket must be reopened rather than
-the send repeated. `GsmResult::isRetryable()` encodes it in one place.
+So the library keeps clear of a full buffer: `GsmProfile::sendWindow` is how much
+may be on its way without the far end's acknowledgement, which `AT+CIPACK`
+tells, and `write()` takes less in the meantime. If a send does come up short, it
+is never repeated blindly: `AT+CIPACK` says how much was taken, and the stream
+goes on from exactly there, or the socket ends if the module takes no more.
 
 ### Receiving is polled, never pushed
 

@@ -143,7 +143,10 @@ private:
     void reset();
 
     void beginOpen();
-    void beginSend();
+    bool beginSend();
+    bool sendMayGo(size_t chunk);
+    void askAcked();
+    void sent(size_t bytes);
     void beginFetch();
     void checkUnread();
     void armUnreadCheck();
@@ -157,6 +160,8 @@ private:
     static void onOpenReply(void* context, const char* line, size_t length);
     static void onSendDone(void* context, GsmResult result);
     static void onSendReply(void* context, const char* line, size_t length);
+    static void onAckedDone(void* context, GsmResult result);
+    static void onAckedReply(void* context, const char* line, size_t length);
     static void onFetchDone(void* context, GsmResult result);
     static void onFetchReply(void* context, const char* line, size_t length);
     static void onUnreadDone(void* context, GsmResult result);
@@ -231,6 +236,30 @@ private:
     size_t  _txSize = 0;
     size_t  _txCount = 0;
     size_t  _txInFlight = 0;
+
+    // What the module holds of this connection's stream, where it can be asked
+    // (GsmProfile::sendWindow). _taken counts what it confirmed, _acked what the
+    // far end had acknowledged when last asked.
+    uint32_t   _taken = 0;
+    uint32_t   _acked = 0;
+    uint32_t   _saidTaken = 0;        // the last answer, checked in onAckedDone()
+    uint32_t   _saidAcked = 0;
+    bool       _answered = false;     // ... and that there was one
+    bool       _asksAcked = false;    // off again when the module cannot say
+    bool       _heard = false;        // the far end has sent something
+
+    // The send waits: for room, or - _inDoubt - to learn how much of the last
+    // one was taken, _txInFlight bytes of which are still at the head of _tx.
+    bool       _waiting = false;
+    bool       _inDoubt = false;
+    uint8_t    _refusals = 0;         // sends in a row of which nothing was taken
+    GsmResult  _doubt = GsmStatus::Ok;
+    gsm_time_t _askAckedAt = 0;
+    gsm_time_t _movedAt = 0;          // the last progress while it waits
+
+    // A fetch goes before the next send: turn and turn about, so that a long
+    // send does not leave what arrives lying in the module.
+    bool _fetchFirst = false;
 
     uint8_t* _rx = nullptr;       // a ring of _rxSize bytes
     size_t  _rxSize = 0;
@@ -317,6 +346,18 @@ public:
     uint8_t slots() const { return _count != 0 ? _count : _wantSlots; }
     size_t txBufferSize() const { return _wantTx; }
     size_t rxBufferSize() const { return _wantRx; }
+
+    // The last open connection that ended without end() asking for it: what a
+    // log needs to tell a full module from a far end that hung up.
+    struct Loss {
+        uint32_t  count = 0;          // since the start
+        GsmResult reason = GsmStatus::Ok;
+        bool      byPeer = false;     // the module said it was closed
+        uint32_t  taken = 0;          // bytes the module took ...
+        uint32_t  acked = 0;          // ... and the far end acknowledged, when last asked
+        size_t    unsent = 0;         // left here
+    };
+    const Loss& lastLoss() const { return _loss; }
     uint8_t available() const;
     uint8_t openCount() const;
 
@@ -344,6 +385,8 @@ private:
     uint8_t _count = 0;
     size_t  _haveTx = 0;               // the buffers _sockets was built with
     size_t  _haveRx = 0;
+    uint8_t _nextSlot = 0;             // where open() looks first
+    Loss    _loss;
     uint8_t _wantSlots = GSM_SOCKET_SLOTS;
     size_t  _wantTx = GSM_SOCKET_TX_BUFFER;
     size_t  _wantRx = GSM_SOCKET_RX_BUFFER;

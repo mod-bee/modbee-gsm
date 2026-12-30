@@ -108,6 +108,13 @@ struct GsmProfile {
     uint16_t maxRecvChunk = 1024;
     uint16_t maxTlsSendChunk = 0;    // 0 = same as maxSendChunk
 
+    // The most a TCP stream leaves unacknowledged in the module before the next
+    // send waits - for a module whose send buffer, once full, costs the
+    // connection, and that can be asked what the far end has acknowledged
+    // (GsmDriver::ackQueryCommand). It also bounds what queues in front of a
+    // connection made next. 0 = no limit.
+    uint16_t sendWindow = 0;
+
     // A module may cap the whole command line far below what we ever build,
     // but it is recorded because a driver that starts assembling certificate
     // data would meet it.
